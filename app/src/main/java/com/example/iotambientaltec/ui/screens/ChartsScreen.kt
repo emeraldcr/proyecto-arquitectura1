@@ -19,6 +19,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.iotambientaltec.data.model.EnvironmentalData
 import java.text.SimpleDateFormat
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun ChartsScreen(factory: AppViewModelFactory) {
@@ -35,9 +36,7 @@ fun ChartsScreen(factory: AppViewModelFactory) {
         .sortedBy { it.timestamp }
         .takeLast(192) // 4 días (48 slots/día)
 
-    val comparison = state.data
-        .sortedBy { it.timestamp }
-        .takeLast(576) // 4 días x 3 variables
+    val comparison = state.data // La comparación recorta cada sensor por separado para no sesgar la muestra
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { 
             Column {
@@ -66,7 +65,7 @@ fun ChartsScreen(factory: AppViewModelFactory) {
         }
         item { VariableDropdown(state.variable, vm::setVariable) }
         item { ChartCard("Evolución temporal - ${variableLabels[state.variable]}") { LineChart(selected) } }
-        item { ChartCard("Comparación entre variables (líneas traslapadas)") { ComparisonChart(comparison) } }
+        item { ChartCard("Comparación de tendencias entre sensores") { ComparisonChart(comparison) } }
     }
 }
 
@@ -227,46 +226,45 @@ private fun ComparisonChart(data: List<EnvironmentalData>) {
         "humidity" to Color(0xFF1E88E5),
         "wind" to Color(0xFF43A047)
     )
-    val groupedByVariable = data
-        .groupBy { it.variable }
-        .mapValues { (_, values) -> values.sortedBy { it.timestamp }.takeLast(192) }
-    val allValues = groupedByVariable.values.flatten().map(EnvironmentalData::value)
-    val rawMin = allValues.minOrNull() ?: 0.0
-    val rawMax = allValues.maxOrNull() ?: 1.0
-    val padding = ((rawMax - rawMin) * 0.1).coerceAtLeast(1.0)
-    val min = rawMin - padding
-    val max = rawMax + padding
-    val range = (max - min).takeIf { it > 0 } ?: 1.0
-    val timelineDates = remember(groupedByVariable) {
-        groupedByVariable.values
-            .flatten()
-            .sortedBy { it.timestamp }
-            .map { it.date }
-    }
+    val variableOrder = listOf("temperature", "humidity", "wind")
+    val analysis = remember(data) { buildComparisonAnalysis(data, variableOrder) }
 
     Column(Modifier.fillMaxWidth()) {
+        Text(
+            "Escala comparativa normalizada: 0 = mínimo reciente y 100 = máximo reciente de cada sensor.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+
         Row(Modifier.fillMaxWidth()) {
-            YAxisLabels(min = min, max = max)
-            
+            NormalizedYAxisLabels()
+
             Canvas(Modifier.weight(1f).height(220.dp).background(Color(0xFFF8F9FA))) {
                 val gridLines = 4
                 for (i in 0..gridLines) {
                     val y = i * size.height / gridLines
-                    drawLine(Color.LightGray.copy(alpha = 0.3f), Offset(0f, y), Offset(size.width, y), 1f)
+                    drawLine(Color.LightGray.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), 1f)
                 }
 
-                groupedByVariable.entries.forEach { (variable, points) ->
-                    if (points.size < 2) return@forEach
-                    val color = colors[variable] ?: Color.DarkGray
-                    val path = Path()
-                    
-                    val pointCount = points.size
-                    points.forEachIndexed { i, point ->
-                        val x = i * size.width / (pointCount - 1).coerceAtLeast(1)
-                        val y = size.height - (((point.value - min) / range).toFloat() * size.height)
-                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                if (analysis.series.any { it.points.size >= 2 }) {
+                    analysis.series.forEach { serie ->
+                        if (serie.points.size < 2) return@forEach
+                        val color = colors[serie.variable] ?: Color.DarkGray
+                        val path = Path()
+
+                        serie.points.forEachIndexed { i, point ->
+                            val x = ((point.timestamp - analysis.minTimestamp).toFloat() / analysis.timestampRange) * size.width
+                            val y = size.height - ((point.normalizedValue / 100.0).toFloat() * size.height)
+                            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        }
+
+                        drawPath(path = path, color = color.copy(alpha = 0.88f), style = Stroke(width = 4f))
+                        val last = serie.points.last()
+                        val lastX = ((last.timestamp - analysis.minTimestamp).toFloat() / analysis.timestampRange) * size.width
+                        val lastY = size.height - ((last.normalizedValue / 100.0).toFloat() * size.height)
+                        drawCircle(color = color, radius = 5f, center = Offset(lastX, lastY))
                     }
-                    drawPath(path = path, color = color.copy(alpha = 0.8f), style = Stroke(width = 3.5f))
                 }
                 drawLine(Color.Gray, Offset(0f, size.height), Offset(size.width, size.height), 1.5f)
             }
@@ -275,39 +273,180 @@ private fun ComparisonChart(data: List<EnvironmentalData>) {
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth()) {
             Spacer(Modifier.width(45.dp))
-            DateAxisLabels(dates = timelineDates, modifier = Modifier.weight(1f))
+            DateAxisLabels(dates = analysis.timelineDates, modifier = Modifier.weight(1f))
         }
+
+        Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            groupedByVariable.keys.forEach { variable ->
+            analysis.series.forEach { serie ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(10.dp).background(colors[variable] ?: Color.DarkGray))
+                    Box(Modifier.size(10.dp).background(colors[serie.variable] ?: Color.DarkGray))
                     Spacer(Modifier.width(4.dp))
-                    Text(variableLabels[variable] ?: variable, style = MaterialTheme.typography.labelSmall)
+                    Text(variableLabels[serie.variable] ?: serie.variable, style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
+
         Spacer(Modifier.height(12.dp))
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
             shape = MaterialTheme.shapes.small,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(Modifier.padding(12.dp)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Conclusión comparativa:", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-                Text(
-                    "Esta gráfica permite observar la correlación entre variables. Por ejemplo, en San Carlos es usual que al subir la temperatura, la humedad descienda significativamente.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(Modifier.height(6.dp))
-                val latestValuesText = groupedByVariable.entries
-                    .sortedBy { it.key }
-                    .joinToString(" | ") { (variable, points) ->
-                        val latest = points.lastOrNull()?.value ?: 0.0
-                        "${variableLabels[variable] ?: variable}: ${"%.1f".format(latest)}"
-                    }
-                Text("Lectura actual: $latestValuesText", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                if (analysis.series.isEmpty()) {
+                    Text("No hay datos suficientes de Firebase para comparar sensores.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text(analysis.summary, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "Últimas lecturas: ${analysis.latestValuesText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        "Tendencias: ${analysis.trendsText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
+    }
+}
+
+private data class NormalizedPoint(
+    val timestamp: Long,
+    val date: String,
+    val rawValue: Double,
+    val normalizedValue: Double
+)
+
+private data class ComparisonSeries(
+    val variable: String,
+    val unit: String,
+    val points: List<NormalizedPoint>,
+    val minValue: Double,
+    val maxValue: Double,
+    val latestValue: Double,
+    val rawDelta: Double,
+    val normalizedDelta: Double
+)
+
+private data class ComparisonAnalysis(
+    val series: List<ComparisonSeries>,
+    val minTimestamp: Long,
+    val timestampRange: Long,
+    val timelineDates: List<String>,
+    val latestValuesText: String,
+    val trendsText: String,
+    val summary: String
+)
+
+private fun buildComparisonAnalysis(
+    data: List<EnvironmentalData>,
+    variableOrder: List<String>
+): ComparisonAnalysis {
+    val validData = data
+        .filter { it.variable in variableOrder && it.date.isNotBlank() }
+        .sortedBy { it.timestamp }
+
+    val grouped = variableOrder.mapNotNull { variable ->
+        val points = validData.filter { it.variable == variable }.takeLast(192)
+        if (points.isEmpty()) null else variable to points
+    }
+
+    val allWindowPoints = grouped.flatMap { it.second }
+    val minTimestamp = allWindowPoints.minOfOrNull { it.timestamp } ?: 0L
+    val maxTimestamp = allWindowPoints.maxOfOrNull { it.timestamp } ?: 1L
+    val timestampRange = (maxTimestamp - minTimestamp).coerceAtLeast(1L)
+
+    val series = grouped.map { (variable, points) ->
+        val minValue = points.minOf { it.value }
+        val maxValue = points.maxOf { it.value }
+        val valueRange = (maxValue - minValue).takeIf { it > 0.0 }
+        val normalizedPoints = points.map { point ->
+            val normalized = valueRange?.let { ((point.value - minValue) / it) * 100.0 } ?: 50.0
+            NormalizedPoint(
+                timestamp = point.timestamp,
+                date = point.date,
+                rawValue = point.value,
+                normalizedValue = normalized.coerceIn(0.0, 100.0)
+            )
+        }
+        ComparisonSeries(
+            variable = variable,
+            unit = points.lastOrNull()?.unit?.ifBlank { unitFor(variable) } ?: unitFor(variable),
+            points = normalizedPoints,
+            minValue = minValue,
+            maxValue = maxValue,
+            latestValue = points.last().value,
+            rawDelta = points.last().value - points.first().value,
+            normalizedDelta = normalizedPoints.last().normalizedValue - normalizedPoints.first().normalizedValue
+        )
+    }
+
+    val latestValuesText = series.joinToString(" | ") { serie ->
+        "${variableLabels[serie.variable] ?: serie.variable}: ${"%.1f".format(serie.latestValue)} ${serie.unit}"
+    }
+    val trendsText = series.joinToString(" | ") { serie ->
+        "${variableLabels[serie.variable] ?: serie.variable}: ${trendLabel(serie.normalizedDelta)} (${"%+.1f".format(serie.rawDelta)} ${serie.unit})"
+    }
+    val summary = buildComparisonSummary(series)
+
+    return ComparisonAnalysis(
+        series = series,
+        minTimestamp = minTimestamp,
+        timestampRange = timestampRange,
+        timelineDates = allWindowPoints.sortedBy { it.timestamp }.map { it.date },
+        latestValuesText = latestValuesText,
+        trendsText = trendsText,
+        summary = summary
+    )
+}
+
+private fun trendLabel(delta: Double): String = when {
+    delta > 12.0 -> "sube"
+    delta < -12.0 -> "baja"
+    else -> "estable"
+}
+
+private fun buildComparisonSummary(series: List<ComparisonSeries>): String {
+    if (series.size < 2) return "Se necesita información de al menos dos sensores para obtener una relación comparativa."
+
+    val temperature = series.firstOrNull { it.variable == "temperature" }
+    val humidity = series.firstOrNull { it.variable == "humidity" }
+    val wind = series.firstOrNull { it.variable == "wind" }
+
+    val messages = mutableListOf<String>()
+    if (temperature != null && humidity != null) {
+        val oppositeDirection = temperature.normalizedDelta * humidity.normalizedDelta < 0
+        val bothStable = abs(temperature.normalizedDelta) <= 12.0 && abs(humidity.normalizedDelta) <= 12.0
+        messages += when {
+            bothStable -> "Temperatura y humedad permanecen relativamente estables en el periodo mostrado."
+            oppositeDirection -> "Temperatura y humedad muestran un comportamiento inverso, útil para identificar periodos más secos o más húmedos."
+            else -> "Temperatura y humedad se movieron en la misma dirección; conviene revisar si hubo una condición ambiental común durante ese lapso."
+        }
+    }
+
+    if (wind != null) {
+        val windTrend = trendLabel(wind.normalizedDelta)
+        messages += "El viento ${if (windTrend == "estable") "se mantiene estable" else windTrend}, lo que ayuda a interpretar si los cambios se dispersan o se concentran localmente."
+    }
+
+    return messages.joinToString(" ")
+}
+
+@Composable
+private fun NormalizedYAxisLabels() {
+    Column(
+        Modifier.height(220.dp).width(45.dp).padding(end = 8.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.End
+    ) {
+        Text("100", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        Text("50", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        Text("0", style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
 }
 
